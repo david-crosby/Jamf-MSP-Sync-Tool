@@ -1,0 +1,19 @@
+{
+  "name": "jamf-msp-automation",
+  "version": "1.0.0",
+  "description": "Infrastructure-as-code platform for managing Jamf Pro tenancies across MSP clients",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/your-org/jamf-msp-automation.git"
+  },
+  "keywords": [
+    "jamf",
+    "terraform",
+    "msp",
+    "automation",
+    "macos",
+    "mdm"
+  ],
+  "author": "David Crosby <bing@bing-bong.co.uk>",
+  "license": "MIT"
+}

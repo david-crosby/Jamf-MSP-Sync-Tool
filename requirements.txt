@@ -1,0 +1,41 @@
+# Python Dependencies for Jamf MSP Automation
+# Install using: uv pip install -r requirements.txt
+
+# Core dependencies
+requests>=2.31.0
+python-dateutil>=2.8.2
+
+# CLI and argument parsing
+click>=8.1.7
+
+# Data validation and serialization
+pydantic>=2.5.0
+
+# YAML processing (for configuration files)
+pyyaml>=6.0.1
+
+# JSON schema validation
+jsonschema>=4.20.0
+
+# Rich terminal output
+rich>=13.7.0
+
+# HTTP client with better features
+httpx>=0.25.2
+
+# JWT token handling
+pyjwt>=2.8.0
+
+# Testing (optional, for development)
+pytest>=7.4.3
+pytest-cov>=4.1.0
+pytest-mock>=3.12.0
+
+# Code quality (optional, for development)
+black>=23.12.1
+ruff>=0.1.9
+mypy>=1.7.1
+
+# Documentation (optional, for development)
+mkdocs>=1.5.3
+mkdocs-material>=9.5.2

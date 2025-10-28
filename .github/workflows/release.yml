@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    name: Release Please
+    runs-on: ubuntu-latest
+    
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          # Use conventional commits
+          release-type: simple
+          package-name: jamf-msp-automation
+          
+          # Changelog configuration
+          changelog-types: |
+            [
+              {"type":"feat","section":"Features","hidden":false},
+              {"type":"fix","section":"Bug Fixes","hidden":false},
+              {"type":"perf","section":"Performance Improvements","hidden":false},
+              {"type":"refactor","section":"Code Refactoring","hidden":false},
+              {"type":"docs","section":"Documentation","hidden":false},
+              {"type":"chore","section":"Miscellaneous","hidden":false},
+              {"type":"security","section":"Security Updates","hidden":false}
+            ]
+  
+  create-release-notes:
+    name: Create Detailed Release Notes
+    runs-on: ubuntu-latest
+    needs: release-please
+    if: needs.release-please.outputs.release_created
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Generate release notes
+        id: notes
+        run: |
+          # Get the previous tag
+          PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          CURRENT_TAG="${{ needs.release-please.outputs.tag_name }}"
+          
+          # Generate detailed notes
+          echo "# Release $CURRENT_TAG" > release_notes.md
+          echo "" >> release_notes.md
+          echo "## What's Changed" >> release_notes.md
+          echo "" >> release_notes.md
+          
+          if [ -n "$PREVIOUS_TAG" ]; then
+            git log $PREVIOUS_TAG..HEAD --pretty=format:"- %s (%h)" >> release_notes.md
+          else
+            git log --pretty=format:"- %s (%h)" >> release_notes.md
+          fi
+          
+          echo "" >> release_notes.md
+          echo "" >> release_notes.md
+          echo "## Terraform Modules" >> release_notes.md
+          echo "" >> release_notes.md
+          echo "- Jamf Pro Module" >> release_notes.md
+          echo "- Jamf Protect Module" >> release_notes.md
+          echo "- Common Module" >> release_notes.md
+          echo "" >> release_notes.md
+          echo "## Deployment" >> release_notes.md
+          echo "" >> release_notes.md
+          echo "This release has been automatically deployed to the test environment." >> release_notes.md
+          echo "Production deployment requires manual approval via the deployment workflow." >> release_notes.md
+      
+      - name: Update release
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const notes = fs.readFileSync('release_notes.md', 'utf8');
+            
+            // Get the release
+            const releases = await github.rest.repos.listReleases({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 1
+            });
+            
+            if (releases.data.length > 0) {
+              const release = releases.data[0];
+              
+              // Update the release with detailed notes
+              await github.rest.repos.updateRelease({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                release_id: release.id,
+                body: notes
+              });
+            }
+  
+  notify-release:
+    name: Notify Release
+    runs-on: ubuntu-latest
+    needs: [release-please, create-release-notes]
+    if: needs.release-please.outputs.release_created
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      
+      - name: Install dependencies
+        run: uv pip install --system requests
+      
+      - name: Send Slack notification
+        if: secrets.SLACK_WEBHOOK_URL != ''
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          curl -X POST "$SLACK_WEBHOOK_URL" \
+            -H 'Content-Type: application/json' \
+            -d "{
+              \"text\": \"📦 New Release: ${{ needs.release-please.outputs.tag_name }}\",
+              \"blocks\": [
+                {
+                  \"type\": \"section\",
+                  \"text\": {
+                    \"type\": \"mrkdwn\",
+                    \"text\": \"*New Release Available*\n\n*Version:* ${{ needs.release-please.outputs.tag_name }}\n*Repository:* ${GITHUB_REPOSITORY}\n\n<${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${{ needs.release-please.outputs.tag_name }}|View Release Notes>\"
+                  }
+                }
+              ]
+            }"
+      
+      - name: Create HaloPSA ticket for release
+        env:
+          HALOPSA_URL: ${{ secrets.HALOPSA_URL }}
+          HALOPSA_CLIENT_ID: ${{ secrets.HALOPSA_CLIENT_ID }}
+          HALOPSA_CLIENT_SECRET: ${{ secrets.HALOPSA_CLIENT_SECRET }}
+        run: |
+          python scripts/halopsa_integration.py create-ticket \
+            --subject "New Jamf Automation Release: ${{ needs.release-please.outputs.tag_name }}" \
+            --description "A new release of the Jamf MSP Automation platform is available. Version: ${{ needs.release-please.outputs.tag_name }}. Please review the release notes and plan deployment." \
+            --category "Infrastructure" \
+            --priority "Normal" \
+            --link "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${{ needs.release-please.outputs.tag_name }}"

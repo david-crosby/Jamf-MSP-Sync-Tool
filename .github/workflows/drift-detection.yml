@@ -1,0 +1,319 @@
+name: Drift Detection
+
+on:
+  schedule:
+    # Run every 6 hours
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to check'
+        required: true
+        type: choice
+        options:
+          - all
+          - test
+          - client1
+          - client2
+
+env:
+  PYTHON_VERSION: '3.11'
+  TF_VERSION: '1.5.0'
+
+jobs:
+  detect-drift:
+    name: Detect Configuration Drift
+    runs-on: ubuntu-latest
+    
+    strategy:
+      matrix:
+        environment: [test, client1, client2]  # Add more environments as needed
+      max-parallel: 3
+      fail-fast: false
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      
+      - name: Install dependencies
+        run: uv pip install --system -r requirements.txt
+      
+      - name: Get environment credentials
+        id: get-creds
+        run: |
+          ENV_UPPER=$(echo "${{ matrix.environment }}" | tr '[:lower:]' '[:upper:]')
+          echo "url_secret=JAMF_${ENV_UPPER}_URL" >> $GITHUB_OUTPUT
+          echo "id_secret=JAMF_${ENV_UPPER}_CLIENT_ID" >> $GITHUB_OUTPUT
+          echo "secret_secret=JAMF_${ENV_UPPER}_CLIENT_SECRET" >> $GITHUB_OUTPUT
+      
+      - name: Run drift detection
+        id: drift
+        env:
+          JAMF_URL: ${{ secrets[format('JAMF_{0}_URL', matrix.environment)] }}
+          JAMF_CLIENT_ID: ${{ secrets[format('JAMF_{0}_CLIENT_ID', matrix.environment)] }}
+          JAMF_CLIENT_SECRET: ${{ secrets[format('JAMF_{0}_CLIENT_SECRET', matrix.environment)] }}
+        run: |
+          echo "Running drift detection for ${{ matrix.environment }}..."
+          
+          python scripts/drift_detector.py \
+            --environment "${{ matrix.environment }}" \
+            --jamf-url "$JAMF_URL" \
+            --client-id "$JAMF_CLIENT_ID" \
+            --client-secret "$JAMF_CLIENT_SECRET" \
+            --output-format json \
+            > drift_report_${{ matrix.environment }}.json
+          
+          # Check if drift was detected
+          if [ -s drift_report_${{ matrix.environment }}.json ]; then
+            DRIFT_COUNT=$(jq '.drift_count' drift_report_${{ matrix.environment }}.json)
+            echo "drift_detected=true" >> $GITHUB_OUTPUT
+            echo "drift_count=$DRIFT_COUNT" >> $GITHUB_OUTPUT
+          else
+            echo "drift_detected=false" >> $GITHUB_OUTPUT
+            echo "drift_count=0" >> $GITHUB_OUTPUT
+          fi
+      
+      - name: Upload drift report
+        if: steps.drift.outputs.drift_detected == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-report-${{ matrix.environment }}
+          path: drift_report_${{ matrix.environment }}.json
+      
+      - name: Terraform Plan (detect changes)
+        if: steps.drift.outputs.drift_detected == 'true'
+        working-directory: ./terraform
+        env:
+          JAMF_CLIENT_ID: ${{ secrets[format('JAMF_{0}_CLIENT_ID', matrix.environment)] }}
+          JAMF_CLIENT_SECRET: ${{ secrets[format('JAMF_{0}_CLIENT_SECRET', matrix.environment)] }}
+        run: |
+          # Configure credentials
+          cat > ${{ matrix.environment }}.auto.tfvars <<EOF
+          jamf_url = "${{ secrets[format('JAMF_{0}_URL', matrix.environment)] }}"
+          jamf_client_id = "$JAMF_CLIENT_ID"
+          jamf_client_secret = "$JAMF_CLIENT_SECRET"
+          EOF
+          cp environments/${{ matrix.environment }}.tfvars ./
+          
+          # Initialize and plan
+          terraform init
+          terraform plan -var-file=${{ matrix.environment }}.tfvars -detailed-exitcode | tee plan_output.txt || true
+      
+      - name: Save Terraform plan
+        if: steps.drift.outputs.drift_detected == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan-${{ matrix.environment }}
+          path: terraform/plan_output.txt
+  
+  create-drift-issues:
+    name: Create Drift Issues
+    runs-on: ubuntu-latest
+    needs: detect-drift
+    if: needs.detect-drift.result == 'success'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Download all drift reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: drift-report-*
+          path: drift-reports
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      
+      - name: Install dependencies
+        run: uv pip install --system requests
+      
+      - name: Process drift reports
+        id: process
+        run: |
+          TOTAL_DRIFT=0
+          ENVIRONMENTS_WITH_DRIFT=""
+          
+          for report in drift-reports/*/drift_report_*.json; do
+            if [ -f "$report" ]; then
+              ENV=$(basename "$report" | sed 's/drift_report_//' | sed 's/.json//')
+              DRIFT_COUNT=$(jq '.drift_count' "$report")
+              
+              if [ "$DRIFT_COUNT" -gt 0 ]; then
+                TOTAL_DRIFT=$((TOTAL_DRIFT + DRIFT_COUNT))
+                ENVIRONMENTS_WITH_DRIFT="$ENVIRONMENTS_WITH_DRIFT\n- $ENV: $DRIFT_COUNT changes"
+              fi
+            fi
+          done
+          
+          echo "total_drift=$TOTAL_DRIFT" >> $GITHUB_OUTPUT
+          echo "environments=$ENVIRONMENTS_WITH_DRIFT" >> $GITHUB_OUTPUT
+      
+      - name: Create GitHub Issue
+        if: steps.process.outputs.total_drift > 0
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            
+            // Read all drift reports
+            const reports = [];
+            const driftDir = 'drift-reports';
+            
+            if (fs.existsSync(driftDir)) {
+              const files = fs.readdirSync(driftDir, { recursive: true });
+              for (const file of files) {
+                if (file.endsWith('.json')) {
+                  const filePath = path.join(driftDir, file);
+                  const content = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+                  if (content.drift_count > 0) {
+                    reports.push(content);
+                  }
+                }
+              }
+            }
+            
+            // Create issue body
+            let body = `## ⚠️ Configuration Drift Detected\n\n`;
+            body += `**Detection Time:** ${new Date().toISOString()}\n\n`;
+            body += `**Summary:** ${reports.length} environment(s) with drift detected.\n\n`;
+            
+            for (const report of reports) {
+              body += `### ${report.environment}\n\n`;
+              body += `**Drift Count:** ${report.drift_count}\n\n`;
+              
+              if (report.changes && report.changes.length > 0) {
+                body += `**Changes Detected:**\n`;
+                for (const change of report.changes) {
+                  body += `- ${change.resource_type}: ${change.resource_name}\n`;
+                  body += `  - Type: ${change.change_type}\n`;
+                  body += `  - Details: ${change.details}\n\n`;
+                }
+              }
+              
+              body += `---\n\n`;
+            }
+            
+            body += `## Actions Required\n\n`;
+            body += `1. Review the detected changes\n`;
+            body += `2. Determine if changes are authorised\n`;
+            body += `3. If unauthorised, run remediation workflow\n`;
+            body += `4. If authorised, update Terraform configuration\n\n`;
+            body += `**Workflow Run:** [View Details](${context.payload.repository.html_url}/actions/runs/${context.runId})`;
+            
+            // Create the issue
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `Configuration Drift Detected - ${new Date().toISOString().split('T')[0]}`,
+              body: body,
+              labels: ['drift-detection', 'security', 'infrastructure']
+            });
+  
+  notify-drift:
+    name: Send Drift Notifications
+    runs-on: ubuntu-latest
+    needs: detect-drift
+    if: needs.detect-drift.result == 'success'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Download all drift reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: drift-report-*
+          path: drift-reports
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      
+      - name: Install dependencies
+        run: uv pip install --system requests
+      
+      - name: Send Slack notification
+        if: env.SLACK_WEBHOOK_URL != ''
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          # Count total drift
+          TOTAL_DRIFT=0
+          for report in drift-reports/*/drift_report_*.json; do
+            if [ -f "$report" ]; then
+              DRIFT_COUNT=$(jq '.drift_count' "$report")
+              TOTAL_DRIFT=$((TOTAL_DRIFT + DRIFT_COUNT))
+            fi
+          done
+          
+          if [ $TOTAL_DRIFT -gt 0 ]; then
+            curl -X POST "$SLACK_WEBHOOK_URL" \
+              -H 'Content-Type: application/json' \
+              -d "{
+                \"text\": \"⚠️ Configuration Drift Detected\",
+                \"blocks\": [
+                  {
+                    \"type\": \"section\",
+                    \"text\": {
+                      \"type\": \"mrkdwn\",
+                      \"text\": \"*Configuration Drift Alert*\n\n$TOTAL_DRIFT changes detected across Jamf tenancies.\n\nPlease review the GitHub issue for details.\"
+                    }
+                  }
+                ]
+              }"
+          fi
+      
+      - name: Update HaloPSA
+        if: always()
+        env:
+          HALOPSA_URL: ${{ secrets.HALOPSA_URL }}
+          HALOPSA_CLIENT_ID: ${{ secrets.HALOPSA_CLIENT_ID }}
+          HALOPSA_CLIENT_SECRET: ${{ secrets.HALOPSA_CLIENT_SECRET }}
+        run: |
+          # Count total drift
+          TOTAL_DRIFT=0
+          for report in drift-reports/*/drift_report_*.json; do
+            if [ -f "$report" ]; then
+              DRIFT_COUNT=$(jq '.drift_count' "$report")
+              TOTAL_DRIFT=$((TOTAL_DRIFT + DRIFT_COUNT))
+            fi
+          done
+          
+          if [ $TOTAL_DRIFT -gt 0 ]; then
+            python scripts/halopsa_integration.py create-ticket \
+              --subject "Configuration Drift Detected - $TOTAL_DRIFT Changes" \
+              --description "Automated drift detection has identified $TOTAL_DRIFT configuration changes across Jamf tenancies. Please review and remediate." \
+              --category "Infrastructure" \
+              --priority "High"
+          fi
