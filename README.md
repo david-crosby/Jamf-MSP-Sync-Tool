@@ -344,8 +344,6 @@ See [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for common issues and solution
 
 For issues or questions:
 - Create a GitHub issue
-- Contact: bing@bing-bong.co.uk
-- HaloPSA: Create a support ticket
 
 ## Warranty Disclaimer
 
